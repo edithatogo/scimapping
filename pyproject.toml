@@ -30,7 +30,6 @@ keywords = ["bibliometrics", "science mapping", "scientometrics", "network analy
 dependencies = [
     "requests>=2.20.0",
     "pymed>=0.8.9",
-    "requests>=2.20.0",
     "metaknowledge>=3.4.1",
     "dimcli>=1.4", # For Dimensions API
     "openalex>=0.1.0", # For OpenAlex API
@@ -41,6 +40,7 @@ dependencies = [
     "bibtexparser>=1.2.0",
     "rispy>=0.3",
     "endnote-parser>=0.1.0",
+    "scholarly>=1.7", # For Google Scholar scraping (example version, check latest)
     # Note: pybliometrics for Scopus is also a key dependency but has caused issues.
     # Add it here once those are resolvable or if a stable version is confirmed.
     # "pybliometrics>=4.0"

@@ -30,7 +30,23 @@ To create a modular, comprehensive, user-friendly, and extensible Python ecosyst
     *   [ ] Conduct exhaustive research to identify additional data sources for `scisourcer`.
     *   [ ] Research best practices for data pre-processing, deduplication, and parsing for `sciwrangler`.
     *   [ ] Research advanced bibliometric and scientometric analysis techniques for `sciprocessor`.
-*   **Status:** Planned.
+    *   [P] **Full `pybibx` Integration:** (Currently conceptual)
+        *   [P] Refine `PybibxAnalyzer` with concrete (mocked) `pybibx` API calls and data transformations. - *Done conceptually*
+        *   [_] Actual `pybibx` library testing, installation, and direct integration (environment permitting).
+    *   [P] **Robust Funding Data:**
+        *   [P] Enhance `FundingAnalyzer` with NLP (`spaCy`) for extracting from acknowledgements. - *Initial NLP version done*
+        *   [P] **CrossRef Integration for Funding Data Enrichment.**
+            *   [X] Initial enrichment service implemented.
+            *   [X] Refined to merge data into common `funding_entries` field.
+        *   [P] Enhance data source parsers for better structured funding data extraction. - *Initial pass completed; further refinement & testing needed.*
+    *   [X] **Gender Analysis Module:**
+        *   [X] Conceptual `GenderAnalyzer` with placeholder logic.
+        *   [X] Integrated `gender-guesser`.
+    *   [X] Refine common data format:
+        *   [X] Defined and implemented `funding_entries` in parsers (initial pass and refinements).
+        *   [X] Defined and implemented `cited_references` in parsers (initial pass and refinements, including DOI/WoS ID prioritization in WoS).
+    *   [P] Expand unit test coverage and address existing test execution blockers if environment allows. - *Ongoing, some tests still blocked.*
+*   **Status:** In Progress. Key data structures (`funding_entries`, `cited_references`) defined and parsers iteratively refined. Conceptual `pybibx` and initial Gender/Funding analyzers are in place. CrossRef enrichment added.
 
 ### Phase 3: Advanced Analysis, Visualization, and Usability
 

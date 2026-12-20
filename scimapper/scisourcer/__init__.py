@@ -1,4 +1,4 @@
-# __init__.py for the data_sources subpackage
+# __init__.py for the scisourcer subpackage
 
 # Import the main function from each data source module
 from .pubmed import search_pubmed, _parse_pubmed_article

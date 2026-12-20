@@ -71,38 +71,17 @@ class TestCrossRefEnrichment(unittest.TestCase):
 
     def setUp(self):
         # Make copies of records for each test to avoid interference
-        """
-        Prepares a fresh copy of the sample records before each test to prevent test interference.
-        """
         self.records = [rec.copy() for rec in SAMPLE_RECORDS_FOR_ENRICHMENT]
 
     @patch('scimapper.sciwrangler.enrichment.Crossref_class') # Corrected patch target
     @patch('scimapper.sciwrangler.enrichment.HABANERO_AVAILABLE', True)
     def test_enrichment_success_multiple_dois(self, MockCrossref_class_arg): # Renamed arg for clarity
-        """
-        Test enrichment of multiple records with various DOI scenarios, verifying batching, DOI normalization, and correct assignment of funding entries.
-        
-        This test simulates CrossRef API responses for multiple unique DOIs, including cases with multiple funders, no funders, duplicate DOIs, and API errors. It asserts that:
-        - The CrossRef client is instantiated with the correct mailto.
-        - DOIs are batched and all unique DOIs are queried.
-        - Funding entries are correctly extracted and assigned to records, including funder names, grant IDs, CrossRef funder IDs, and source information.
-        - Records without DOIs, with no funder info, or with API errors remain unmodified.
-        - Duplicate DOIs receive consistent enrichment.
-        """
+        """Test successful enrichment for multiple DOIs, including DOI normalization and batching."""
         mock_cr_instance = MockCrossref_class_arg.return_value # Corrected to MockCrossref_class_arg
 
         # Simulate cr.works(ids=...) behavior: it takes a list of DOIs
         # and returns a list of corresponding results.
         def works_side_effect(ids=None):
-            """
-            Simulates the CrossRef API `works` method by returning mock responses for provided DOIs.
-            
-            Parameters:
-                ids (list of str, optional): List of DOI strings to query.
-            
-            Returns:
-                list: Mocked CrossRef API responses corresponding to the provided DOIs.
-            """
             results_map = {
                 "10.1234/doi1": MOCK_CROSSREF_RESPONSE_DOI1,
                 "10.1234/doi2": MOCK_CROSSREF_RESPONSE_DOI2, # Note: input DOI has https:// prefix
@@ -194,11 +173,7 @@ class TestCrossRefEnrichment(unittest.TestCase):
     @patch('scimapper.sciwrangler.enrichment.Crossref_class') # Corrected patch target
     @patch('scimapper.sciwrangler.enrichment.HABANERO_AVAILABLE', True)
     def test_enrichment_api_call_general_exception(self, MockCrossref_class_arg):
-        """
-        Test that a general exception during the CrossRef API call results in no enrichment and appropriate warnings.
-        
-        Verifies that when an exception (e.g., network timeout) occurs during the CrossRef API request, the original records are returned unchanged and relevant warnings are issued.
-        """
+        """Test handling of a general exception during API call."""
         mock_cr_instance = MockCrossref_class_arg.return_value
         mock_cr_instance.works.side_effect = Exception("Network timeout")
 
@@ -240,11 +215,7 @@ class TestCrossRefEnrichment(unittest.TestCase):
     @patch('scimapper.sciwrangler.enrichment.Crossref_class') # Corrected patch target
     @patch('scimapper.sciwrangler.enrichment.HABANERO_AVAILABLE', True)
     def test_enrichment_merges_with_existing_funding_entries(self, MockCrossref_class_arg): # Argument already correctly named
-        """
-        Test that enrichment merges CrossRef funding data with existing funding entries in records.
-        
-        Verifies that new CrossRef funding entries are appended to records with existing funding data, and that overlapping funders are deduplicated and updated with CrossRef information (such as funder IDs and grant IDs) without overwriting the original source of information.
-        """
+        """Test that CrossRef data appends/merges with existing funding_entries."""
         mock_cr_instance = MockCrossref_class_arg.return_value # Use the correct argument name
 
         # Mock CrossRef response for a DOI
@@ -257,15 +228,6 @@ class TestCrossRefEnrichment(unittest.TestCase):
         }
         # This lambda will be the side_effect for cr.works(ids=...)
         def works_side_effect_merge(ids=None):
-            """
-            Simulates CrossRef API responses for specific DOI batches to support funding data enrichment tests.
-            
-            Parameters:
-                ids (list, optional): List of DOI strings to query.
-            
-            Returns:
-                list: A list containing mock CrossRef API response dictionaries for the provided DOIs, or an empty list if no match is found.
-            """
             if ids == ["10.1000/doi1"]: # Make sure to match cleaned DOI
                 return [doi1_cr_response]
             # Handle the dup DOI case separately or make side_effect more general
@@ -322,12 +284,158 @@ class TestCrossRefEnrichment(unittest.TestCase):
 
         enriched_dup = enrich_records_with_crossref_funding(record_with_dup_funding_potential, mailto="test@example.com")
 
-        self.assertEqual(len(enriched_dup[0]["funding_entries"]), 1, "Duplicate entry should not be added; existing one should be updated.")
+        self.assertEqual(len(enriched_dup[0]["funding_entries"]), 1, "Duplicate entry should be merged; not added as new.")
         updated_entry = enriched_dup[0]["funding_entries"][0]
-        self.assertEqual(updated_entry.get("funder_name"), "National Science Foundation") # Normalized from "NSF" via _normalize_funder_name_enrich
+        # Name matching is part of the new logic. If "NSF" from CR normalizes to "National Science Foundation"
+        # and matches the existing entry, it should merge.
+        self.assertEqual(updated_entry.get("funder_name"), "National Science Foundation")
         self.assertIn("CR-X1", updated_entry.get("grant_ids", []))
-        self.assertEqual(updated_entry.get("funder_crossref_id"), "10.13039/100000001", "CrossRef ID should be added/updated.")
-        self.assertEqual(updated_entry.get("source_of_info"), "parser", "Original source_of_info should be kept if entry is updated.")
+        self.assertEqual(updated_entry.get("funder_crossref_id"), "10.13039/100000001")
+        # Source of info should indicate augmentation
+        self.assertEqual(updated_entry.get("source_of_info"), "parser; crossref_api_augmentation")
+
+
+    @patch('scimapper.sciwrangler.enrichment.Crossref_class')
+    @patch('scimapper.sciwrangler.enrichment.HABANERO_AVAILABLE', True)
+    def test_enrichment_prioritized_merging_logic(self, MockCrossref_class_arg):
+        """Test the new prioritized merging logic for CrossRef funding data."""
+        mock_cr_instance = MockCrossref_class_arg.return_value
+
+        # --- Test Data Setup ---
+        # Case 1: Match by CrossRef ID, augment existing
+        record1_initial = {
+            "doi": "10.001/doi1", "funding_entries": [
+                {"funder_name": "Old Funder Name", "funder_crossref_id": "10.13039/CRID1", "grant_ids": ["OLD_G1"], "source_of_info": "source1"}
+            ]} # Added funder_crossref_id to existing entry
+        cr_response1 = {"DOI": "10.001/doi1", "funder": [{
+            "name": "CrossRef Funder Name A", "DOI": "10.13039/CRID1", "ror":"ror1", "award": ["CR_G1", "OLD_G1"]
+        }]}
+
+        # Case 2: Match by ROR ID (no CrossRef ID match), augment existing
+        record2_initial = {
+            "doi": "10.002/doi2", "funding_entries": [
+                {"funder_name": "Funder By ROR", "funder_ror_id": "ror2", "grant_ids": ["OLD_G2"], "source_of_info": "source2"}
+            ]}
+        cr_response2 = {"DOI": "10.002/doi2", "funder": [{ # Different CrossRef ID or missing
+            "name": "CrossRef Funder Name B", "DOI": "10.13039/CRID_OTHER", "ror":"ror2", "award": ["CR_G2"]
+        }]}
+
+        # Case 3: Match by Name (no ID match), augment existing
+        record3_initial = {
+            "doi": "10.003/doi3", "funding_entries": [
+                {"funder_name": "National Institutes of Health", "grant_ids": ["OLD_G3"], "source_of_info": "source3"} # Will be normalized
+            ]}
+        cr_response3 = {"DOI": "10.003/doi3", "funder": [{ # No CR_ID or ROR_ID, or different ones
+            "name": "NIH", "award": ["CR_G3"], "DOI":"10.13039/SOME_OTHER_ID" # Name "NIH" normalizes to "National Institutes of Health"
+        }]}
+
+        # Case 4: No match, add as new entry
+        record4_initial = {
+            "doi": "10.004/doi4", "funding_entries": [
+                {"funder_name": "Existing Funder", "grant_ids": ["OLD_G4"], "funder_crossref_id": "10.13039/EXISTING_CRID", "source_of_info": "source4"}
+            ]}
+        cr_response4 = {"DOI": "10.004/doi4", "funder": [{
+            "name": "New Funder From CR", "DOI": "10.13039/NEW_CRID", "ror":"new_ror", "award": ["NEW_G1"]
+        }]}
+
+        # Case 5: CrossRef provides ID, existing entry has only name. Existing name is generic.
+        record5_initial = {
+            "doi": "10.005/doi5", "funding_entries": [
+                {"funder_name": "Unknown Funder", "grant_ids": ["OLD_G5"], "source_of_info": "source5"}
+            ]}
+        cr_response5 = {"DOI": "10.005/doi5", "funder": [{
+            "name": "Specific Funder Name From CR", "DOI": "10.13039/CRID5", "award": ["CR_G5"]
+        }]}
+
+        # Case 6: CrossRef provides only name and award, matches existing entry by name. Existing has ID.
+        record6_initial = {
+            "doi": "10.006/doi6", "funding_entries": [
+                {"funder_name": "Wellcome Trust", "funder_crossref_id":"10.13039/100004440", "grant_ids": ["WT_OLD"], "source_of_info": "source6"}
+            ]}
+        cr_response6 = {"DOI": "10.006/doi6", "funder": [{
+            "name": "Wellcome Trust", "award": ["WT_NEW_FROM_CR", "WT_OLD"] # No IDs in this CR funder entry
+        }]}
+
+
+        mock_records_map = {
+            "10.001/doi1": record1_initial, "10.002/doi2": record2_initial,
+            "10.003/doi3": record3_initial, "10.004/doi4": record4_initial,
+            "10.005/doi5": record5_initial, "10.006/doi6": record6_initial,
+        }
+        mock_cr_responses_map = {
+            "10.001/doi1": cr_response1, "10.002/doi2": cr_response2,
+            "10.003/doi3": cr_response3, "10.004/doi4": cr_response4,
+            "10.005/doi5": cr_response5, "10.006/doi6": cr_response6,
+        }
+
+        def works_side_effect_detailed(ids=None):
+            return [{"status":"ok", "message-type":"work", "message-version":"1.0.0", "message": mock_cr_responses_map[doi]} for doi in ids if doi in mock_cr_responses_map]
+        mock_cr_instance.works.side_effect = works_side_effect_detailed
+
+        test_records_list = [record1_initial, record2_initial, record3_initial, record4_initial, record5_initial, record6_initial]
+
+        # Enrich the records (modifies in place)
+        enrich_records_with_crossref_funding(test_records_list, mailto="test@example.com")
+
+        # --- Assertions ---
+        # Record 1 (Matched by CrossRef ID)
+        r1_entries = record1_initial["funding_entries"]
+        self.assertEqual(len(r1_entries), 1)
+        self.assertEqual(r1_entries[0]["funder_name"], "CrossRef Funder Name A") # Name updated
+        self.assertEqual(r1_entries[0]["funder_crossref_id"], "10.13039/CRID1")
+        self.assertEqual(r1_entries[0]["funder_ror_id"], "ror1") # ROR added
+        self.assertListEqual(r1_entries[0]["grant_ids"], sorted(["OLD_G1", "CR_G1"]))
+        self.assertEqual(r1_entries[0]["source_of_info"], "source1; crossref_api_augmentation")
+
+        # Record 2 (Matched by ROR ID)
+        r2_entries = record2_initial["funding_entries"]
+        self.assertEqual(len(r2_entries), 1)
+        self.assertEqual(r2_entries[0]["funder_name"], "CrossRef Funder Name B") # Name updated
+        self.assertEqual(r2_entries[0]["funder_ror_id"], "ror2")
+        self.assertEqual(r2_entries[0].get("funder_crossref_id"), "10.13039/CRID_OTHER") # CR ID added
+        self.assertListEqual(r2_entries[0]["grant_ids"], sorted(["OLD_G2", "CR_G2"]))
+        self.assertEqual(r2_entries[0]["source_of_info"], "source2; crossref_api_augmentation")
+
+        # Record 3 (Matched by Name)
+        r3_entries = record3_initial["funding_entries"]
+        self.assertEqual(len(r3_entries), 1)
+        self.assertEqual(r3_entries[0]["funder_name"], "National Institutes of Health") # Name was already normalized
+        self.assertEqual(r3_entries[0].get("funder_crossref_id"), "10.13039/SOME_OTHER_ID") # CR ID added
+        self.assertListEqual(r3_entries[0]["grant_ids"], sorted(["OLD_G3", "CR_G3"]))
+        self.assertEqual(r3_entries[0]["source_of_info"], "source3; crossref_api_augmentation")
+
+        # Record 4 (No Match - New Entry Added)
+        r4_entries = record4_initial["funding_entries"]
+        self.assertEqual(len(r4_entries), 2)
+        new_entry_r4 = next(e for e in r4_entries if e["source_of_info"] == "crossref_api")
+        self.assertEqual(new_entry_r4["funder_name"], "New Funder From CR")
+        self.assertEqual(new_entry_r4["funder_crossref_id"], "10.13039/NEW_CRID")
+        self.assertEqual(new_entry_r4["funder_ror_id"], "new_ror")
+        self.assertListEqual(new_entry_r4["grant_ids"], ["NEW_G1"])
+
+        # Record 5 (No ID match, Name mismatch with "Unknown Funder" -> New entry from CR)
+        r5_entries = record5_initial["funding_entries"]
+        self.assertEqual(len(r5_entries), 2)
+
+        unknown_funder_entry_r5 = next(e for e in r5_entries if e.get("funder_name") == "Unknown Funder")
+        self.assertIsNotNone(unknown_funder_entry_r5)
+        self.assertListEqual(unknown_funder_entry_r5["grant_ids"], ["OLD_G5"])
+        self.assertEqual(unknown_funder_entry_r5["source_of_info"], "source5")
+        self.assertNotIn("funder_crossref_id", unknown_funder_entry_r5) # Should not gain CRID5
+
+        specific_funder_entry_r5 = next(e for e in r5_entries if e.get("funder_name") == "Specific Funder Name From CR")
+        self.assertIsNotNone(specific_funder_entry_r5)
+        self.assertEqual(specific_funder_entry_r5["funder_crossref_id"], "10.13039/CRID5")
+        self.assertListEqual(specific_funder_entry_r5["grant_ids"], ["CR_G5"])
+        self.assertEqual(specific_funder_entry_r5["source_of_info"], "crossref_api")
+
+        # Record 6 (Matched by Name, existing entry had ID, CR entry doesn't. ID should be preserved.)
+        r6_entries = record6_initial["funding_entries"]
+        self.assertEqual(len(r6_entries), 1)
+        self.assertEqual(r6_entries[0]["funder_name"], "Wellcome Trust")
+        self.assertEqual(r6_entries[0]["funder_crossref_id"], "10.13039/100004440") # Original ID preserved
+        self.assertListEqual(r6_entries[0]["grant_ids"], sorted(["WT_OLD", "WT_NEW_FROM_CR"]))
+        self.assertEqual(r6_entries[0]["source_of_info"], "source6; crossref_api_augmentation")
 
 
 if __name__ == '__main__':

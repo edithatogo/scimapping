@@ -37,11 +37,6 @@ _FUNDER_NORMALIZATION_MAP_ENRICH = {
 }
 
 def _normalize_funder_name_enrich(name: str) -> str:
-    """
-    Normalize a funder name string to a canonical form for enrichment purposes.
-    
-    Returns "Unknown Funder" if the input is empty or not a string; otherwise, returns a normalized funder name using a predefined mapping, or the stripped original name if no mapping exists.
-    """
     if not name or not isinstance(name, str):
         return "Unknown Funder" # Or return the input if preferred for non-strings
     stripped_name = name.strip()
@@ -53,17 +48,16 @@ def enrich_records_with_crossref_funding(
     batch_size: int = 20 # CrossRef API best practice for /works?ids= is around 20-50 DOIs
 ) -> List[Dict[str, Any]]:
     """
-    Enriches publication records with funding information from CrossRef using their DOIs.
-    
-    For each record containing a DOI, queries the CrossRef API in batches to retrieve associated funding data. Extracted funder names, CrossRef funder registry IDs, and grant award IDs are normalized and merged into each record's `funding_entries` list, avoiding simple duplicates. Handles missing dependencies, absent DOIs, and API errors gracefully.
-    
-    Parameters:
-        records (List[Dict[str, Any]]): List of publication records, each ideally containing a 'doi' field.
-        mailto (Optional[str]): Email address for polite CrossRef API usage. Defaults to a generic address if not provided.
-        batch_size (int): Number of DOIs to query per CrossRef API request. Defaults to 20.
-    
+    Enriches a list of publication records with funding information from CrossRef using their DOIs.
+    Funding information is merged into the 'funding_entries' list of each record.
+
+    Args:
+        records: A list of records in the common internal format. Each record should ideally have a 'doi' field.
+        mailto: An email address for CrossRef's polite API pool. Highly recommended.
+        batch_size: Number of DOIs to include in a single batch request to CrossRef.
+
     Returns:
-        List[Dict[str, Any]]: The input records, potentially augmented with new funding entries in the 'funding_entries' field.
+        The list of records, potentially augmented with new entries in the 'funding_entries' field.
     """
     if not HABANERO_AVAILABLE or Crossref_class is None:
         warnings.warn("Enrichment: habanero library not available. Skipping CrossRef funding enrichment.", RuntimeWarning)
@@ -150,7 +144,11 @@ def enrich_records_with_crossref_funding(
 
                         funder_registry_id = funder_info.get("DOI") # CrossRef Funder Registry DOI
                         if funder_registry_id and isinstance(funder_registry_id, str) and funder_registry_id.startswith("10.13039/"):
-                            entry["funder_crossref_id"] = funder_registry_id
+                            entry["funder_crossref_id"] = funder_registry_id.strip() # Strip
+
+                        funder_ror = funder_info.get("ror") # Extract ROR ID
+                        if funder_ror and isinstance(funder_ror, str) and str(funder_ror).strip():
+                            entry["funder_ror_id"] = str(funder_ror).strip()
 
                         awards = funder_info.get("award", [])
                         if awards:
@@ -168,23 +166,81 @@ def enrich_records_with_crossref_funding(
                            records[original_record_index]["funding_entries"] is None:
                             records[original_record_index]["funding_entries"] = []
 
-                        # Append new CrossRef entries.
-                        # More sophisticated merging/deduplication could be added here if needed.
-                        # For now, append all, assuming FundingAnalyzer might consolidate later or user wants all sources.
-                        for cr_entry in crossref_funding_entries_for_this_doi:
-                            # Basic check to avoid adding exact same funder-grant text if already present from another source
-                            # This check is very simple. True deduplication is complex.
-                            is_duplicate_simple = False
-                            for existing_entry in records[original_record_index]["funding_entries"]: # type: ignore
-                                if existing_entry.get("funder_name") == cr_entry.get("funder_name") and \
-                                   set(existing_entry.get("grant_ids", [])) == set(cr_entry.get("grant_ids",[])):
-                                    is_duplicate_simple = True
-                                    # Update existing entry with CrossRef Funder ID if missing
-                                    if "funder_crossref_id" in cr_entry and "funder_crossref_id" not in existing_entry:
-                                        existing_entry["funder_crossref_id"] = cr_entry["funder_crossref_id"]
-                                    break
-                            if not is_duplicate_simple:
-                                records[original_record_index]["funding_entries"].append(cr_entry) # type: ignore
+                        # New Merging Logic:
+                        current_record_funding_entries = records[original_record_index]["funding_entries"] # type: ignore
+
+                        for cr_funder_entry_data in crossref_funding_entries_for_this_doi:
+                            matched_existing_entry = None
+                            match_type = None
+
+                            # 1. Try to match by CrossRef Funder ID
+                            cr_funder_crossref_id = cr_funder_entry_data.get("funder_crossref_id")
+                            if cr_funder_crossref_id:
+                                for existing_entry in current_record_funding_entries:
+                                    if existing_entry.get("funder_crossref_id") == cr_funder_crossref_id:
+                                        matched_existing_entry = existing_entry
+                                        match_type = "crossref_id"
+                                        break
+
+                            # 2. If no match by CrossRef ID, try by ROR ID
+                            cr_funder_ror_id = cr_funder_entry_data.get("funder_ror_id")
+                            if not matched_existing_entry and cr_funder_ror_id:
+                                for existing_entry in current_record_funding_entries:
+                                    if existing_entry.get("funder_ror_id") == cr_funder_ror_id:
+                                        matched_existing_entry = existing_entry
+                                        match_type = "ror_id"
+                                        break
+
+                            # 3. If no match by IDs, try by normalized Funder Name
+                            cr_funder_name = cr_funder_entry_data.get("funder_name")
+                            if not matched_existing_entry and cr_funder_name:
+                                # Normalization already happened when cr_funder_entry_data was created
+                                for existing_entry in current_record_funding_entries:
+                                    existing_funder_name_norm = _normalize_funder_name_enrich(existing_entry.get("funder_name", ""))
+                                    if existing_funder_name_norm == cr_funder_name and existing_funder_name_norm != "Unknown Funder":
+                                        matched_existing_entry = existing_entry
+                                        match_type = "name"
+                                        break
+
+                            if matched_existing_entry:
+                                # Augment the matched_existing_entry
+                                original_source = matched_existing_entry.get("source_of_info", "")
+                                if "crossref_api" not in original_source:
+                                    if original_source and original_source != "crossref_api":
+                                        new_source_info = f"{original_source}; crossref_api_augmentation"
+                                        matched_existing_entry["source_of_info"] = new_source_info
+                                    else:
+                                        matched_existing_entry["source_of_info"] = "crossref_api"
+
+                                if cr_funder_crossref_id and not matched_existing_entry.get("funder_crossref_id"):
+                                    matched_existing_entry["funder_crossref_id"] = cr_funder_crossref_id
+                                if cr_funder_ror_id and not matched_existing_entry.get("funder_ror_id"):
+                                    matched_existing_entry["funder_ror_id"] = cr_funder_ror_id
+
+                                # Update funder_name if matched by ID.
+                                # Prefer CrossRef's name if it's specific (not "Unknown Funder") and non-empty.
+                                if match_type in ["crossref_id", "ror_id"] and cr_funder_name:
+                                    # cr_funder_name is already normalized and stripped.
+                                    if cr_funder_name != "Unknown Funder":
+                                        matched_existing_entry["funder_name"] = cr_funder_name
+                                    # If cr_funder_name is "Unknown Funder", we keep the existing name,
+                                    # unless the existing name is also "Unknown Funder" or None/empty.
+                                    # This is implicitly handled: if existing name is specific, it won't be overwritten by "Unknown Funder".
+                                    # If existing name is also "Unknown Funder", no change occurs, which is fine.
+
+                                cr_grant_ids = cr_funder_entry_data.get("grant_ids")
+                                if cr_grant_ids:
+                                    existing_grants = set(matched_existing_entry.get("grant_ids", []))
+                                    newly_added_grants_flag = False
+                                    for cr_grant in cr_grant_ids:
+                                        if cr_grant not in existing_grants:
+                                            existing_grants.add(cr_grant)
+                                            newly_added_grants_flag = True
+                                    if newly_added_grants_flag:
+                                        matched_existing_entry["grant_ids"] = sorted(list(existing_grants))
+                            else:
+                                # No match found, add cr_funder_entry_data as a new entry
+                                current_record_funding_entries.append(cr_funder_entry_data)
 
         except Exception as e:
             warnings.warn(f"Enrichment: Error during CrossRef API call for batch starting with DOI {doi_batch[0] if doi_batch else 'N/A'}: {type(e).__name__} - {e}", RuntimeWarning)

@@ -22,6 +22,7 @@ This document outlines known limitations, unimplemented features, and potential 
 
 ### `scisourcer` (Data Sourcing)
 
+*   [X] **Common Data Format - `cited_references`:** Parsers for PubMed, WoS, Scopus (conceptual), Dimensions (conceptual), and OpenAlex (conceptual) refined to extract available cited reference identifiers (prioritizing DOIs, then source-specific IDs like PMIDs, EIDs, OpenAlex IDs, Dimensions PIDs, WoS UTs) into `cited_references: Optional[List[str]]`. WoS parser improved to try WoS ID if DOI is not found in CR string. Unit tests for PubMed & WoS pass; others remain blocked by environment issues.
 *   [ ] **Exhaustive Research:** Identify and evaluate additional data sources (e.g., Google Scholar, Semantic Scholar, patent databases).
 *   [ ] **Robust Error Handling:** Improve error handling for all data sources.
 *   [ ] **Configuration Management:** Implement a robust configuration system for API keys.
@@ -37,9 +38,23 @@ This document outlines known limitations, unimplemented features, and potential 
 ### `sciprocessor` (Analysis)
 
 *   [ ] **Exhaustive Research:** Explore advanced bibliometric and scientometric analysis techniques.
-*   [ ] **`pybibx` Integration:** Complete the integration with the `pybibx` library.
-*   [ ] **New Analysis Types:** Implement new analysis types (e.g., bibliographic coupling, co-citation analysis, topic modeling).
-*   [ ] **Visualization:** Integrate with visualization libraries.
+*   [ ] **`pybibx` Integration:** Complete the integration with the `pybibx` library (verify API, map fields, test with actual library).
+*   [ ] **Gender Analysis:**
+    *   [X] Integrated `gender-guesser` library into `GenderAnalyzer` with fallback to placeholder logic.
+    *   [X] Added functionality for users to supply a `custom_gender_map` to override/supplement `gender-guesser`. Unit tests updated and pass.
+    *   [ ] Expand statistical reporting in `GenderAnalyzer` (e.g., gender by year, by journal, by field).
+    *   [ ] Further refine documentation on ethical use and limitations of gender inference.
+*   [ ] **Funding Analysis (NLP Enhancement):**
+    *   Initial `spaCy` integration for NLP on acknowledgements.
+    *   Refine NER, expand grant ID regex patterns, improve funder name normalization, and document NLP approach as secondary to structured extraction and CrossRef enrichment.
+*   [ ] **New Analysis Types:** Implement new analysis types (e.g., bibliographic coupling, co-citation analysis, institutional/country collaboration networks, thematic evolution, burst detection, topic modeling).
+*   [ ] **Visualization:** Integrate with visualization libraries (`Matplotlib`, `Seaborn`, `Plotly`, or `NetworkX`).
+
+## Documentation & Examples
+
+1.  **More Examples:** Add more complex example workflows, potentially as Jupyter notebooks.
+2.  **Complete API Reference:** Generate a full API reference using tools like Sphinx.
+3.  **Tutorials:** Write step-by-step tutorials for common use cases.
 
 ## Publication and Community
 

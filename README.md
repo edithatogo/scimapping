@@ -12,6 +12,7 @@ The primary goal of this library is to provide a comprehensive toolkit for:
     *   Web of Science
     *   Dimensions
     *   OpenAlex
+    *   Google Scholar (with caveats)
 *   **Wrangling Data:** Cleaning, normalizing, and deduplicating data from different sources.
 *   **Processing Data:** Utilizing tools like `pybibx` to perform various bibliometric and science mapping analyses.
 

@@ -13,16 +13,8 @@ def search_dimensions_api(
     dsl_instance: Optional[Any] = None
 ) -> List[Dict[str, Any]]:
     """
-    Executes a DSL query against the Dimensions API and returns a list of parsed publication records.
-    
-    Parameters:
-        dsl_query (str): The Dimensions DSL query string to execute.
-        max_results (int, optional): Maximum number of results to return. Defaults to 100.
-    
-    Returns:
-        List[Dict[str, Any]]: A list of standardized dictionaries representing publication records, or an empty list if the API client is unavailable or an error occurs.
-    
-    Requires the 'dimcli' library and valid API credentials to be configured.
+    Searches Dimensions using its API and the DSL (Domain Specific Language).
+    Requires the 'dimcli' library and appropriate API credentials configured.
     """
     if not DIMENSIONS_API_AVAILABLE:
         print("Error: 'dimcli' library not found. Cannot use Dimensions API search.")
@@ -62,15 +54,7 @@ def search_dimensions_api(
 
 def _parse_dimensions_api_record(item_json: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
-    Convert a raw Dimensions API record into a standardized internal dictionary format.
-    
-    Extracts bibliographic metadata including title, authors, journal, year, DOI, abstract, keywords, document type, and Dimensions ID. Also processes cited references and funding information, aggregating funder names, grant IDs, and identifiers. Returns `None` if the input is invalid or lacks a title.
-    
-    Parameters:
-        item_json (dict): Raw JSON record from the Dimensions API.
-    
-    Returns:
-        dict or None: Parsed record in internal format, or `None` if input is invalid.
+    Parses a single record JSON from the Dimensions API into our common internal format.
     """
     if not item_json or not isinstance(item_json, dict):
         return None
@@ -97,14 +81,30 @@ def _parse_dimensions_api_record(item_json: Dict[str, Any]) -> Optional[Dict[str
     elif 'publication_outlet' in item_json:
         journal_title = item_json['publication_outlet']
 
-    keywords = []
+    all_keywords_raw = []
+    # Process 'keywords' field
     if 'keywords' in item_json and isinstance(item_json['keywords'], list):
-        for kw in item_json['keywords']:
-            if isinstance(kw, str): keywords.append(kw)
-            elif isinstance(kw, dict) and 'name' in kw: keywords.append(kw['name'])
-    elif 'concepts' in item_json and isinstance(item_json['concepts'], list):
-        for concept in item_json['concepts']:
-             if isinstance(concept, str): keywords.append(concept)
+        for kw_item in item_json['keywords']:
+            if isinstance(kw_item, str):
+                all_keywords_raw.append(kw_item)
+            elif isinstance(kw_item, dict) and kw_item.get('name'):
+                all_keywords_raw.append(kw_item['name'])
+
+    # Process 'concepts' field
+    if 'concepts' in item_json and isinstance(item_json['concepts'], list):
+        for concept_item in item_json['concepts']:
+             if isinstance(concept_item, str):
+                 all_keywords_raw.append(concept_item)
+             # Assuming concepts can also be dicts with a 'name' key, like keywords
+             elif isinstance(concept_item, dict) and concept_item.get('name'):
+                 all_keywords_raw.append(concept_item['name'])
+
+    # Apply standard normalization
+    processed_keywords = []
+    if all_keywords_raw:
+        normalized_kws = [str(kw).strip().lower() for kw in all_keywords_raw if kw and isinstance(kw, (str, int, float)) and str(kw).strip()]
+        if normalized_kws:
+            processed_keywords = sorted(list(set(normalized_kws)))
 
     parsed = {
         "title": title,
@@ -114,7 +114,7 @@ def _parse_dimensions_api_record(item_json: Dict[str, Any]) -> Optional[Dict[str
         "doi": item_json.get('doi'),
         "dimensions_id": item_json.get('id'),
         "abstract": item_json.get('abstract'),
-        "keywords": list(set(keywords)),
+        "keywords": processed_keywords,
         "document_type": item_json.get('type'),
         "source_type": "dimensions_api",
         # Initialize new fields
@@ -124,8 +124,22 @@ def _parse_dimensions_api_record(item_json: Dict[str, Any]) -> Optional[Dict[str
     }
 
     # --- Extract Cited References ---
+    # item_json["references"] can be:
+    # 1. List of dicts: e.g., [{"id": "pub.ref1"}, {"id": "pub.ref2"}] (from DSL like ...references[id])
+    # 2. List of strings/ints (IDs): e.g., ["pub.refA", "pub.refB", 12345] (from DSL like ...reference_ids)
+    parsed["cited_references"] = None # Initialize
     if "references" in item_json and isinstance(item_json["references"], list):
-        ref_ids = [str(ref_id) for ref_id in item_json["references"] if ref_id and isinstance(ref_id, (str, int))]
+        ref_ids = []
+        for ref_item in item_json["references"]:
+            ref_id_val = None
+            if isinstance(ref_item, dict) and ref_item.get("id"):
+                ref_id_val = str(ref_item["id"]).strip()
+            elif isinstance(ref_item, (str, int)): # Handles if it's just a list of IDs
+                ref_id_val = str(ref_item).strip()
+
+            if ref_id_val: # Ensure not empty string after strip and was valid type
+                ref_ids.append(ref_id_val)
+
         if ref_ids:
             parsed["cited_references"] = sorted(list(set(ref_ids)))
 
@@ -135,19 +149,32 @@ def _parse_dimensions_api_record(item_json: Dict[str, Any]) -> Optional[Dict[str
         for funder_detail in item_json["funders"]:
             if not isinstance(funder_detail, dict): continue
             entry: Dict[str, Any] = {"source_of_info": "dimensions_api_funders_field"}
+            # Refined Funder Name Logic: Prefer name/org, fallback to acronym. Ensure stripping.
             funder_name = funder_detail.get("name") or funder_detail.get("organization")
-            if funder_detail.get("acronym"): funder_name = funder_detail.get("acronym")
-            if funder_name: entry["funder_name"] = str(funder_name)
+            if not funder_name and funder_detail.get("acronym"):
+                funder_name = funder_detail.get("acronym")
+            if funder_name: entry["funder_name"] = str(funder_name).strip()
 
             grant_ids_for_funder = []
+            # Process 'grant_ids' field (flat list of strings)
             if "grant_ids" in funder_detail and isinstance(funder_detail["grant_ids"], list):
-                grant_ids_for_funder.extend([str(gid) for gid in funder_detail["grant_ids"] if gid])
-            elif "grants" in funder_detail and isinstance(funder_detail["grants"], list):
+                grant_ids_for_funder.extend([str(gid).strip() for gid in funder_detail["grant_ids"] if gid and str(gid).strip()])
+
+            # Process 'grants' field (list of dicts with 'id', or list of strings)
+            # This is now an 'if', not 'elif', to process both fields if present.
+            if "grants" in funder_detail and isinstance(funder_detail["grants"], list):
                  for grant_item in funder_detail["grants"]:
+                    gid_val = None
                     if isinstance(grant_item, dict) and grant_item.get("id"):
-                        grant_ids_for_funder.append(str(grant_item["id"]))
-                    elif isinstance(grant_item, str): grant_ids_for_funder.append(grant_item)
-            if grant_ids_for_funder: entry["grant_ids"] = grant_ids_for_funder
+                        gid_val = str(grant_item["id"]).strip()
+                    elif isinstance(grant_item, str) and grant_item.strip(): # Check if string is not empty after strip
+                        gid_val = grant_item.strip()
+
+                    if gid_val: # Add if a valid grant ID was extracted
+                        grant_ids_for_funder.append(gid_val)
+
+            if grant_ids_for_funder:
+                entry["grant_ids"] = sorted(list(set(grant_ids_for_funder))) # Deduplicate and sort
 
             if funder_detail.get("id"): entry["dimensions_funder_id"] = funder_detail.get("id")
             if funder_detail.get("ror_id"): entry["funder_ror_id"] = funder_detail.get("ror_id")
@@ -155,41 +182,45 @@ def _parse_dimensions_api_record(item_json: Dict[str, Any]) -> Optional[Dict[str
             if entry.get("funder_name") or entry.get("grant_ids"):
                 funding_entries_list.append(entry)
 
+    # Process top-level 'supporting_grant_ids'
+    # These are grant IDs not necessarily linked to a specific funder in the 'funders' block.
+    processed_grant_ids_from_structured_funders = set()
+    if funding_entries_list: # If we already have entries from the 'funders' block
+        for entry_from_funder_block in funding_entries_list:
+            if entry_from_funder_block.get("grant_ids"):
+                for gid_in_block in entry_from_funder_block["grant_ids"]:
+                    processed_grant_ids_from_structured_funders.add(gid_in_block)
+
     if "supporting_grant_ids" in item_json and isinstance(item_json["supporting_grant_ids"], list):
-        all_grant_ids_from_field = [str(gid) for gid in item_json["supporting_grant_ids"] if gid]
-        if all_grant_ids_from_field:
-            if not funding_entries_list:
-                funding_entries_list.append({
-                    "funder_name": "Unknown Funder (from supporting_grant_ids)",
-                    "grant_ids": all_grant_ids_from_field,
-                    "source_of_info": "dimensions_api_grant_ids_field"
-                })
-            else: # Heuristic: add to first funder if not already present elsewhere
-                for grant_id in all_grant_ids_from_field:
-                    is_present = any("grant_ids" in entry and grant_id in entry["grant_ids"] for entry in funding_entries_list)
-                    if not is_present:
-                        added_to_existing = False
-                        for entry in funding_entries_list:
-                            if entry.get("funder_name"): # Add to first available funder
-                                if "grant_ids" not in entry: entry["grant_ids"] = []
-                                entry["grant_ids"].append(grant_id) # type: ignore
-                                added_to_existing = True
-                                break
-                        if not added_to_existing: # Fallback if no named funders
-                             funding_entries_list.append({
-                                "funder_name": "Unknown Funder (from supporting_grant_ids)",
-                                "grant_ids": [grant_id], "source_of_info": "dimensions_api_grant_ids_field"})
+        unique_supporting_gids_to_add = []
+        for sup_gid_raw in item_json["supporting_grant_ids"]:
+            if sup_gid_raw is None: # Skip None values explicitly
+                continue
+            sup_gid = str(sup_gid_raw).strip()
+            # Ensure sup_gid is not empty and not already processed from the 'funders' block
+            if sup_gid and sup_gid not in processed_grant_ids_from_structured_funders:
+                if sup_gid not in unique_supporting_gids_to_add: # Avoid duplicates from supporting_grant_ids itself
+                    unique_supporting_gids_to_add.append(sup_gid)
+
+        for unique_sup_gid in unique_supporting_gids_to_add:
+            funding_entries_list.append({
+                # "funder_name": None, # Explicitly no named funder for these
+                "grant_ids": [unique_sup_gid],
+                "source_of_info": "dimensions_api_grant_ids_field",
+                "raw_funding_text": f"Supporting grant ID: {unique_sup_gid}" # Provide context
+            })
+            # No need to add to processed_grant_ids_from_structured_funders here,
+            # as we are creating new entries, not merging.
+
     if funding_entries_list:
+        # Sort final list of entries? Optional, but could be by funder name then grant ID for consistency.
+        # For now, the order is funders block entries, then supporting_grant_id entries.
         parsed["funding_entries"] = funding_entries_list
 
     return parsed
 
 def parse_dimensions_file(file_path: str, encoding: str = 'utf-8') -> List[Dict[str, Any]]:
-    """
-    Placeholder function for parsing Dimensions data from an export file.
-    
-    Currently not implemented; always returns an empty list.
-    """
+    """ Placeholder for parsing Dimensions data from an export file (e.g., CSV). """
     print(f"Notice: File parsing for Dimensions ('{file_path}') is not yet fully implemented.")
     return []
 

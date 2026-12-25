@@ -8,12 +8,7 @@ import time
 # This usually happens in a config.ini file or via environment variables.
 
 def _is_scopus_configured() -> bool:
-    """
-    Check whether a Scopus API key is present in the pybliometrics configuration.
-    
-    Returns:
-        bool: True if an API key is configured, otherwise False.
-    """
+    """Checks if the Scopus API key is likely configured in pybliometrics's main config object."""
     if "Authentication" in config and "APIKey" in config["Authentication"] and config["Authentication"]["APIKey"]:
         return True
     return False
@@ -22,21 +17,21 @@ def search_scopus(
     query: str,
     max_results: int = 25,
     api_key: Optional[str] = None,
-    view: str = "STANDARD"
+    view: str = "STANDARD",
+    fetch_details: bool = True # Fetch full abstract details including references, funding
 ) -> List[Dict[str, Any]]:
     """
-    Performs a Scopus search for articles matching the specified query and returns a list of parsed article metadata dictionaries.
-    
-    The function uses the ScopusSearch interface from pybliometrics to execute the query, handling API key configuration as needed. It limits the number of returned results to `max_results` (up to 200 per request) and parses each result into a standardized dictionary format. Handles missing configuration, Scopus-specific errors, and restores any temporarily overridden API key configuration.
-    
-    Parameters:
-        query (str): The Scopus search query string.
-        max_results (int, optional): Maximum number of articles to return. Defaults to 25.
-        api_key (str, optional): Scopus API key to use for this request. If not provided, uses the configured key.
-        view (str, optional): Scopus API view parameter. Defaults to "STANDARD".
-    
-    Returns:
-        List[Dict[str, Any]]: A list of dictionaries containing parsed metadata for each found article. Returns an empty list if no results are found or an error occurs.
+    Searches Scopus for articles matching the query using ScopusSearch.
+
+    Args:
+        query: The Scopus search query.
+        max_results: The maximum number of results to retrieve.
+        api_key: Optional Scopus API key.
+        view: The view for ScopusSearch (e.g., "STANDARD").
+        fetch_details: If True, fetches full details for each record using
+                       AbstractRetrieval, which provides richer data like funding,
+                       references, and more keywords. Setting to False is faster
+                       but provides less detailed records.
     """
     original_key = None
     api_key_manually_set = False
@@ -63,6 +58,28 @@ def search_scopus(
                 if retrieved_count >= max_results:
                     break
                 parsed_article = _parse_scopus_search_result(res_item)
+
+                # If fetch_details is True, get richer data from AbstractRetrieval
+                if fetch_details and parsed_article.get("scopus_id"):
+                    time.sleep(0.5) # Be polite with API calls
+                    # Use the same API key for the detail fetch if one was provided
+                    current_api_key_for_detail = api_key if api_key_manually_set else None
+                    detailed_info = fetch_scopus_abstract_details(
+                        eid=parsed_article["scopus_id"],
+                        api_key=current_api_key_for_detail
+                    )
+
+                    if detailed_info:
+                        # Merge detailed info into the parsed record.
+                        # Overwrite fields that are better from the detailed view.
+                        parsed_article["keywords"] = detailed_info.get("keywords", parsed_article.get("keywords", []))
+                        parsed_article["abstract"] = detailed_info.get("abstract", parsed_article.get("abstract"))
+                        parsed_article["funding_entries"] = detailed_info.get("funding_entries")
+                        parsed_article["acknowledgements_text_scopus"] = detailed_info.get("acknowledgements_text_scopus")
+                        parsed_article["cited_references"] = detailed_info.get("cited_references")
+                        # Optionally, store the raw detailed response
+                        parsed_article["raw_abstract_retrieval_data"] = detailed_info.get("raw_abstract_retrieval_dict")
+
                 results_list.append(parsed_article)
                 retrieved_count += 1
 
@@ -108,13 +125,7 @@ def search_scopus(
 
 def fetch_scopus_abstract_details(eid: str, api_key: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
-    Retrieve detailed metadata for a Scopus document by its EID, including abstract, keywords, references, and structured funding information.
-    
-    Parameters:
-        eid (str): The Scopus EID of the document to retrieve.
-    
-    Returns:
-        dict or None: A dictionary containing abstract text, author and index keywords, reference count, a list of cited references (DOIs or EIDs), structured funding entries, acknowledgements text, and the raw abstract retrieval dictionary. Returns None if retrieval fails or the document is not found.
+    Fetches detailed information for a single Scopus document.
     """
     original_key = None
     api_key_manually_set = False
@@ -130,12 +141,27 @@ def fetch_scopus_abstract_details(eid: str, api_key: Optional[str] = None) -> Op
     try:
         ab_ret = AbstractRetrieval(identifier=eid, id_type='eid', view="FULL", refresh=False)
 
+        # Process and normalize keywords
+        all_keywords = []
+        author_kws = getattr(ab_ret, 'authkeywords', None)
+        if author_kws and isinstance(author_kws, list):
+            all_keywords.extend(author_kws)
+        index_kws = getattr(ab_ret, 'idxterms', None)
+        if index_kws and isinstance(index_kws, list):
+            all_keywords.extend(index_kws)
+
+        processed_keywords = []
+        if all_keywords:
+            normalized_kws = [str(kw).strip().lower() for kw in all_keywords if kw and isinstance(kw, str) and str(kw).strip()]
+            if normalized_kws:
+                processed_keywords = sorted(list(set(normalized_kws)))
+
         details = {
+            "keywords": processed_keywords,
             "abstract": getattr(ab_ret, 'abstract', None),
-            "author_keywords": getattr(ab_ret, 'authkeywords', None),
-            "index_keywords": getattr(ab_ret, 'idxterms', None),
             "references_count": getattr(ab_ret, 'refcount', None),
-            "references": [ref.id for ref in getattr(ab_ret, 'references', []) if ref and hasattr(ref, 'id') and ref.id],
+            # Handle if ab_ret.references is None before list comprehension
+            "references": [ref.id for ref in (getattr(ab_ret, 'references', None) or []) if ref and hasattr(ref, 'id') and ref.id],
             # "funding_details" was a previous simpler structure, replacing with funding_entries
             # "funding_details": {
             #     "agency": getattr(ab_ret, 'funding_agency', None),
@@ -175,7 +201,9 @@ def fetch_scopus_abstract_details(eid: str, api_key: Optional[str] = None) -> Op
                     funding_entries_list.append(entry)
 
         # Store the full funding_text for potential NLP by FundingAnalyzer or direct display
-        if hasattr(ab_ret, 'funding_text') and ab_ret.funding_text and isinstance(ab_ret.funding_text, str):
+        details['acknowledgements_text_scopus'] = None # Initialize
+        if hasattr(ab_ret, 'funding_text') and ab_ret.funding_text and \
+           isinstance(ab_ret.funding_text, str) and ab_ret.funding_text.strip():
             details['acknowledgements_text_scopus'] = ab_ret.funding_text.strip()
 
         if funding_entries_list:
@@ -245,9 +273,7 @@ def fetch_scopus_abstract_details(eid: str, api_key: Optional[str] = None) -> Op
 
 def _parse_scopus_search_result(item: Any) -> Dict[str, Any]:
     """
-    Convert a single Scopus search result item into a standardized dictionary format.
-    
-    Extracts key metadata fields such as title, authors, journal, year, DOI, Scopus EID, PubMed ID, abstract, keywords, document type, and acknowledgements. Also includes the raw search result data for reference.
+    Parses a single item from ScopusSearch results (a namedtuple) into our common internal format.
     """
     authors_list = []
     if getattr(item, 'authors', None) and isinstance(item.authors, list):
@@ -271,7 +297,10 @@ def _parse_scopus_search_result(item: Any) -> Dict[str, Any]:
 
     keywords = []
     if getattr(item, 'authkeywords', None) and isinstance(item.authkeywords, str):
-        keywords = [k.strip() for k in item.authkeywords.split('|') if k.strip()]
+        # Apply full normalization: split by '|', strip, lowercase, unique, sort
+        raw_kws = [k.strip().lower() for k in item.authkeywords.split('|') if k.strip()]
+        if raw_kws:
+            keywords = sorted(list(set(raw_kws)))
 
     document_type = getattr(item, 'aggregationType', None)
     if not document_type and hasattr(item, 'subtypeDescription'):

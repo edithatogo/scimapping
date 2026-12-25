@@ -7,11 +7,7 @@ import metaknowledge # For creating mock Record objects if needed
 class TestWoSDataSource(unittest.TestCase):
 
     def test_parse_wos_record_full(self):
-        """
-        Test parsing a comprehensive Web of Science (WoS) record using a mocked metaknowledge.Record object.
-        
-        This test verifies that all expected fields are correctly extracted and transformed by `_parse_wos_record`, including title, authors, journal, year, DOI, WoS ID (with prefix removal), abstract, keywords (merged and deduplicated from DE and ID fields), document type, times cited, source type, raw data preservation, acknowledgements text (from FX), funding entries (parsed from FU), and cited references (DOIs extracted and cleaned). It asserts the correctness and completeness of the parsed output for a fully populated WoS record.
-        """
+        """Test parsing a fairly complete WoS record from metaknowledge.Record."""
         # Create a mock metaknowledge.Record object
         # metaknowledge.Record behaves like a dict with special properties
         mock_mk_record_dict = {
@@ -28,27 +24,18 @@ class TestWoSDataSource(unittest.TestCase):
             'TC': "10", # Times Cited
             'FU': "National Science Foundation (NSF) (Grant XYZ123, ABC-456); Wellcome Trust (WT0987)",
             'FX': "This work was supported by the NSF and Wellcome Trust. Additional thanks for internal grant.",
-            'CR': [ # Cited References
+            'CR': [
                 "Smith J, 2020, J AM CHEM SOC, V1, P1, DOI 10.1000/jacs.test.1",
                 "Doe A, 2019, NATURE, V2, P2, DOI 10.1038/nature.test.2",
-                "Lee C, 2018, SCIENCE, V3, P3 (No DOI here)",
-                "Cho K, 2022, J PHYS CHEM B, V126, P789, DOI 10.1021/acs.jpcb.1c09525." # DOI with trailing dot
+                "Lee C, 2018, SCIENCE, V3, P3 (No DOI here, but WOS:000012345000001)",
+                "Cho K, 2022, J PHYS CHEM B, V126, P789, DOI 10.1021/acs.jpcb.1c09525.",
+                "Beta B, 2017, PROC IEEE, WOS:000098765000002, DOI 10.1109/PROC.2017.001"
             ]
         }
         mock_mk_record = MagicMock()
 
         # Configure the mock's get method and dict conversion
         def get_side_effect(key, default=None):
-            """
-            Retrieve a value from the mock record dictionary for the given key, returning a default if the key is not present.
-            
-            Parameters:
-                key: The key to look up in the mock record dictionary.
-                default: The value to return if the key is not found.
-            
-            Returns:
-                The value associated with the key, or the default if the key is missing.
-            """
             return mock_mk_record_dict.get(key, default)
 
         mock_mk_record.get.side_effect = get_side_effect
@@ -76,11 +63,8 @@ class TestWoSDataSource(unittest.TestCase):
         self.assertEqual(parsed["doi"], "10.1234/wos.test.1")
         self.assertEqual(parsed["wos_id"], "000testwosid001") # Prefix "WOS:" removed
         self.assertEqual(parsed["abstract"], "This is the abstract of the test paper.")
-        self.assertIn("keyword1", parsed["keywords"])
-        self.assertIn("keyword2", parsed["keywords"])
-        self.assertIn("keyword plus A", parsed["keywords"])
-        self.assertIn("keyword plus B", parsed["keywords"])
-        self.assertEqual(len(parsed["keywords"]), 4) # Ensure no duplicates if DE/ID overlap (though not in this mock)
+        # Check keyword normalization (sorted, unique, lowercase)
+        self.assertListEqual(parsed["keywords"], sorted(["keyword plus a", "keyword plus b", "keyword1", "keyword2"]))
         self.assertEqual(parsed["document_type"], "Article")
         self.assertEqual(parsed["times_cited_wos"], "10")
         self.assertEqual(parsed["source_type"], "wos")
@@ -116,34 +100,114 @@ class TestWoSDataSource(unittest.TestCase):
         # Assert cited_references
         self.assertIn("cited_references", parsed)
         self.assertIsNotNone(parsed["cited_references"])
-        expected_cited_dois = sorted([
-            "10.1000/jacs.test.1",
-            "10.1038/nature.test.2",
-            "10.1021/acs.jpcb.1c09525" # Trailing dot should be removed
+        expected_cited_ids = sorted([
+            "10.1000/jacs.test.1",          # From CR item 1 (DOI)
+            "10.1038/nature.test.2",      # From CR item 2 (DOI)
+            "WOS:000012345000001",        # From CR item 3 (WoS ID, no DOI)
+            "10.1021/acs.jpcb.1c09525",   # From CR item 4 (DOI, trailing dot removed)
+            "10.1109/PROC.2017.001"       # From CR item 5 (DOI prioritized over WoS ID)
         ])
-        self.assertListEqual(parsed["cited_references"], expected_cited_dois)
+        self.assertListEqual(parsed["cited_references"], expected_cited_ids)
+
+    def test_parse_wos_record_funding_scenarios(self):
+        """Test various FU and FX funding field scenarios for WoS records."""
+        base_record_data = {'TI': "Funding Test Paper", 'PY': "2023"}
+
+        # Scenario 1: FU missing, FX present -> FX becomes a funding entry
+        record_fx_only_dict = {**base_record_data, 'FX': "Supported by Internal Funds."}
+        mock_rec_fx_only = MagicMock()
+        mock_rec_fx_only.get.side_effect = lambda k, d=None: record_fx_only_dict.get(k, d)
+        mock_rec_fx_only._test_get_raw_dict = lambda: record_fx_only_dict
+        parsed_fx_only = _parse_wos_record(mock_rec_fx_only)
+        self.assertIsNotNone(parsed_fx_only.get("funding_entries"))
+        self.assertEqual(len(parsed_fx_only["funding_entries"]), 1)
+        fx_entry = parsed_fx_only["funding_entries"][0]
+        self.assertEqual(fx_entry["raw_funding_text"], "Supported by Internal Funds.")
+        self.assertEqual(fx_entry["source_of_info"], "wos_FX_field_as_primary")
+        self.assertNotIn("funder_name", fx_entry) # FX as primary doesn't parse funder/grants
+        self.assertNotIn("grant_ids", fx_entry)
+        self.assertEqual(parsed_fx_only.get("acknowledgements_text_fx"), "Supported by Internal Funds.")
+
+        # Scenario 2: FU present but malformed (no parentheses), FX present
+        record_fu_malformed_dict = {
+            **base_record_data,
+            'FU': "Malformed Funder Name Grant 123", # No parens for grant
+            'FX': "Additional FX text."
+        }
+        mock_rec_fu_malformed = MagicMock()
+        mock_rec_fu_malformed.get.side_effect = lambda k, d=None: record_fu_malformed_dict.get(k,d)
+        mock_rec_fu_malformed._test_get_raw_dict = lambda: record_fu_malformed_dict
+        parsed_fu_malformed = _parse_wos_record(mock_rec_fu_malformed)
+        self.assertIsNotNone(parsed_fu_malformed.get("funding_entries"))
+        self.assertEqual(len(parsed_fu_malformed["funding_entries"]), 1)
+        fu_mal_entry = parsed_fu_malformed["funding_entries"][0]
+        self.assertEqual(fu_mal_entry["funder_name"], "Malformed Funder Name Grant 123") # Whole string as funder
+        self.assertNotIn("grant_ids", fu_mal_entry) # No grants extracted
+        self.assertEqual(fu_mal_entry["source_of_info"], "wos_FU_field")
+        self.assertEqual(parsed_fu_malformed.get("acknowledgements_text_fx"), "Additional FX text.")
+
+        # Scenario 3: FU is an empty string, FX present
+        record_fu_empty_str_dict = {**base_record_data, 'FU': "", 'FX': "FX funding here."}
+        mock_rec_fu_empty = MagicMock()
+        mock_rec_fu_empty.get.side_effect = lambda k, d=None: record_fu_empty_str_dict.get(k,d)
+        mock_rec_fu_empty._test_get_raw_dict = lambda: record_fu_empty_str_dict
+        parsed_fu_empty = _parse_wos_record(mock_rec_fu_empty)
+        self.assertIsNotNone(parsed_fu_empty.get("funding_entries"))
+        self.assertEqual(len(parsed_fu_empty["funding_entries"]), 1)
+        fx_entry_after_empty_fu = parsed_fu_empty["funding_entries"][0]
+        self.assertEqual(fx_entry_after_empty_fu["raw_funding_text"], "FX funding here.")
+        self.assertEqual(fx_entry_after_empty_fu["source_of_info"], "wos_FX_field_as_primary")
+        self.assertEqual(parsed_fu_empty.get("acknowledgements_text_fx"), "FX funding here.")
+
+        # Scenario 4: FU with grants but no clear funder name before parentheses: "(Grant 123)"
+        record_fu_grant_only_in_parens_dict = {**base_record_data, 'FU': "(Grant 123)"}
+        mock_rec_fu_grant_only = MagicMock()
+        mock_rec_fu_grant_only.get.side_effect = lambda k, d=None: record_fu_grant_only_in_parens_dict.get(k,d)
+        mock_rec_fu_grant_only._test_get_raw_dict = lambda: record_fu_grant_only_in_parens_dict
+        parsed_fu_grant_only = _parse_wos_record(mock_rec_fu_grant_only)
+        self.assertIsNotNone(parsed_fu_grant_only.get("funding_entries"))
+        self.assertEqual(len(parsed_fu_grant_only["funding_entries"]), 1)
+        fu_grant_only_entry = parsed_fu_grant_only["funding_entries"][0]
+        self.assertEqual(fu_grant_only_entry["funder_name"], "") # Funder name is empty string before parens
+        self.assertListEqual(fu_grant_only_entry["grant_ids"], ["Grant 123"])
+        self.assertEqual(fu_grant_only_entry["source_of_info"], "wos_FU_field")
+
+        # Scenario 5: FU with funder name containing parentheses itself: "Funder (Dept. of Something) (Grant ABC)"
+        record_fu_nested_parens_dict = {**base_record_data, 'FU': "Funder (Dept. of Something) (Grant ABC)"}
+        mock_rec_fu_nested = MagicMock()
+        mock_rec_fu_nested.get.side_effect = lambda k, d=None: record_fu_nested_parens_dict.get(k,d)
+        mock_rec_fu_nested._test_get_raw_dict = lambda: record_fu_nested_parens_dict
+        parsed_fu_nested = _parse_wos_record(mock_rec_fu_nested)
+        self.assertIsNotNone(parsed_fu_nested.get("funding_entries"))
+        self.assertEqual(len(parsed_fu_nested["funding_entries"]), 1)
+        fu_nested_entry = parsed_fu_nested["funding_entries"][0]
+        self.assertEqual(fu_nested_entry["funder_name"], "Funder (Dept. of Something)") # Regex gets last parens
+        self.assertListEqual(fu_nested_entry["grant_ids"], ["Grant ABC"])
+        self.assertEqual(fu_nested_entry["source_of_info"], "wos_FU_field")
+
+        # Scenario 6: FU is a list of strings from metaknowledge
+        record_fu_list_dict = {
+            **base_record_data,
+            'FU': ["Funder A (Grant 1)", "Funder B (Grant 2, Grant 3)"]
+        }
+        mock_rec_fu_list = MagicMock()
+        mock_rec_fu_list.get.side_effect = lambda k, d=None: record_fu_list_dict.get(k,d)
+        mock_rec_fu_list._test_get_raw_dict = lambda: record_fu_list_dict
+        parsed_fu_list = _parse_wos_record(mock_rec_fu_list)
+        self.assertIsNotNone(parsed_fu_list.get("funding_entries"))
+        self.assertEqual(len(parsed_fu_list["funding_entries"]), 2)
+        entry_a = next(e for e in parsed_fu_list["funding_entries"] if e["funder_name"] == "Funder A")
+        entry_b = next(e for e in parsed_fu_list["funding_entries"] if e["funder_name"] == "Funder B")
+        self.assertListEqual(entry_a["grant_ids"], ["Grant 1"])
+        self.assertListEqual(sorted(entry_b["grant_ids"]), sorted(["Grant 2", "Grant 3"]))
 
 
     def test_parse_wos_record_minimal(self):
-        """
-        Test that parsing a minimal WoS record with only a title field returns the correct defaults for all other fields.
-        
-        Verifies that missing fields such as authors, year, keywords, funding entries, acknowledgements, and cited references are handled gracefully and set to their expected default values.
-        """
+        """Test parsing a WoS record with only essential information (e.g., title)."""
         mock_mk_record_dict = {'TI': "Minimal WoS Title"}
 
         mock_mk_record = MagicMock() # spec=metaknowledge.Record removed
         def get_side_effect(key, default=None):
-            """
-            Retrieve a value from the mock record dictionary for the given key, returning a default if the key is not present.
-            
-            Parameters:
-                key: The key to look up in the mock record dictionary.
-                default: The value to return if the key is not found.
-            
-            Returns:
-                The value associated with the key, or the default if the key is missing.
-            """
             return mock_mk_record_dict.get(key, default)
         mock_mk_record.get.side_effect = get_side_effect
         mock_mk_record.__iter__ = lambda s: iter(mock_mk_record_dict)
@@ -168,16 +232,6 @@ class TestWoSDataSource(unittest.TestCase):
 
         mock_mk_record = MagicMock() # spec=metaknowledge.Record removed
         def get_side_effect(key, default=None):
-            """
-            Retrieve a value from the mock record dictionary for the given key, returning a default if the key is not present.
-            
-            Parameters:
-                key: The key to look up in the mock record dictionary.
-                default: The value to return if the key is not found.
-            
-            Returns:
-                The value associated with the key, or the default if the key is missing.
-            """
             return mock_mk_record_dict.get(key, default)
         mock_mk_record.get.side_effect = get_side_effect
         mock_mk_record.__iter__ = lambda s: iter(mock_mk_record_dict)
@@ -189,9 +243,7 @@ class TestWoSDataSource(unittest.TestCase):
         self.assertIsNone(parsed)
 
     def test_parse_wos_record_keyword_handling(self):
-        """
-        Tests that keyword parsing from DE and ID fields merges and deduplicates keywords case-insensitively, preserving unique entries.
-        """
+        """Test keyword parsing, including merging DE and ID, and deduplication."""
         mock_mk_record_dict = {
             'TI': "Keyword Test",
             'DE': "Keyword A; Keyword B; keyword c",
@@ -200,16 +252,6 @@ class TestWoSDataSource(unittest.TestCase):
 
         mock_mk_record = MagicMock() # spec=metaknowledge.Record removed
         def get_side_effect(key, default=None):
-            """
-            Retrieve a value from the mock record dictionary for the given key, returning a default if the key is not present.
-            
-            Parameters:
-                key: The key to look up in the mock record dictionary.
-                default: The value to return if the key is not found.
-            
-            Returns:
-                The value associated with the key, or the default if the key is missing.
-            """
             return mock_mk_record_dict.get(key, default)
         mock_mk_record.get.side_effect = get_side_effect
         mock_mk_record.__iter__ = lambda s: iter(mock_mk_record_dict)
@@ -219,20 +261,14 @@ class TestWoSDataSource(unittest.TestCase):
         parsed = _parse_wos_record(mock_mk_record)
 
         self.assertIsNotNone(parsed)
-        # Order might vary depending on set operations if not careful, but content should be unique
-        # The current implementation preserves order of first appearance (case-insensitively unique)
-        expected_keywords = ["Keyword A", "Keyword B", "keyword c", "Keyword D"]
-        self.assertListEqual(sorted(parsed["keywords"]), sorted(expected_keywords)) # Sort for comparison if order not guaranteed
-        self.assertEqual(len(parsed["keywords"]), 4)
+        # New standard: keywords are unique, lowercased, and sorted.
+        expected_keywords = ["keyword a", "keyword b", "keyword c", "keyword d"]
+        self.assertListEqual(parsed["keywords"], expected_keywords)
 
 
     @patch('metaknowledge.RecordCollection')
     def test_parse_wos_file_success(self, MockRecordCollection):
-        """
-        Test that parse_wos_file successfully parses multiple WoS records from a file.
-        
-        Simulates reading two records from a mocked RecordCollection and verifies that the parsed output contains the correct titles and WoS IDs for each record.
-        """
+        """Test successful parsing of a WoS file via parse_wos_file."""
         # Create mock metaknowledge.Record objects to be returned by the mock RecordCollection
         record_dict1 = {'TI': "Title 1", 'AU': ["Auth A"], 'PY': "2020", 'UT': "WOS:001", 'DI': None, 'AB': None, 'DE': None, 'ID': None, 'DT': None, 'TC': None, 'SO': None}
         record_dict2 = {'TI': "Title 2", 'AU': ["Auth B"], 'PY': "2021", 'UT': "WOS:002", 'DI': None, 'AB': None, 'DE': None, 'ID': None, 'DT': None, 'TC': None, 'SO': None}
@@ -271,11 +307,7 @@ class TestWoSDataSource(unittest.TestCase):
     @patch('builtins.open', new_callable=mock_open, read_data="file content that metaknowledge would parse")
     @patch('metaknowledge.RecordCollection', side_effect=FileNotFoundError("File not found"))
     def test_parse_wos_file_not_found(self, MockRecordCollection, mock_file_open):
-        """
-        Test that parse_wos_file returns an empty list and prints an error message when the input file is not found.
-        
-        This test simulates a FileNotFoundError raised by metaknowledge.RecordCollection and verifies that parse_wos_file handles the exception gracefully.
-        """
+        """Test parse_wos_file when the file is not found (metaknowledge raises FileNotFoundError)."""
         # Even though we mock metaknowledge.RecordCollection to raise FileNotFoundError,
         # the parse_wos_file function itself has a try-except for FileNotFoundError.
         # So, the function should catch it and print a message.

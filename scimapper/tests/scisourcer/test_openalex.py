@@ -11,11 +11,7 @@ class TestOpenAlexDataSource(unittest.TestCase):
 
     @patch('scimapper.scisourcer.openalex.openalex.Works') # Patch where it's used
     def test_search_openalex_works_success(self, MockWorks):
-        """
-        Test that `search_openalex_works` performs a successful OpenAlex API search and correctly parses the returned results.
-        
-        Simulates the OpenAlex API using mocks to verify that the search, filter, and pagination methods are called with the expected arguments. Asserts that the parsed results contain the correct titles, OpenAlex IDs, and author names extracted from the mocked API response.
-        """
+        """Test successful search using OpenAlex API and parsing."""
         mock_works_query_instance = MockWorks.return_value # This is what Works() returns
 
         # Mock the fluent interface (.search().filter().paginate())
@@ -68,9 +64,7 @@ class TestOpenAlexDataSource(unittest.TestCase):
 
     @patch('scimapper.scisourcer.openalex.openalex.Works')
     def test_search_openalex_api_error(self, MockWorks):
-        """
-        Test that search_openalex_works returns an empty list and logs an error when the OpenAlex API raises an exception.
-        """
+        """Test search_openalex_works when the API query itself raises an error."""
         mock_works_query_instance = MockWorks.return_value
         mock_works_query_instance.search.return_value = mock_works_query_instance
         mock_works_query_instance.filter.return_value = mock_works_query_instance
@@ -83,9 +77,7 @@ class TestOpenAlexDataSource(unittest.TestCase):
 
     @patch('scimapper.scisourcer.openalex.openalex.Works')
     def test_search_openalex_no_results(self, MockWorks):
-        """
-        Test that search_openalex_works returns an empty list when the OpenAlex API yields no results.
-        """
+        """Test search_openalex_works when the query returns no results."""
         mock_works_query_instance = MockWorks.return_value
         mock_works_query_instance.search.return_value = mock_works_query_instance
         mock_works_query_instance.filter.return_value = mock_works_query_instance
@@ -95,11 +87,7 @@ class TestOpenAlexDataSource(unittest.TestCase):
         self.assertEqual(results, [])
 
     def test_parse_openalex_work_full(self):
-        """
-        Test that a comprehensive OpenAlex work record is correctly parsed into the expected normalized dictionary fields.
-        
-        Verifies extraction of title, authors, journal, year, DOI, OpenAlex ID, keywords, document type, citation count, source type, and raw data. Confirms that the abstract is None when not implemented.
-        """
+        """Test parsing of a single OpenAlex work record with various fields."""
         item_json = {
             "id": "https://openalex.org/W987",
             "display_name": "Comprehensive OpenAlex Record",
@@ -136,9 +124,7 @@ class TestOpenAlexDataSource(unittest.TestCase):
         self.assertEqual(parsed["raw_data"], item_json)
 
     def test_parse_openalex_work_minimal_title_only(self):
-        """
-        Tests that parsing a minimal OpenAlex work record with only an ID and display name correctly extracts the title and OpenAlex ID, and returns an empty authors list.
-        """
+        """Test parsing with minimal data (only display_name as title)."""
         item_json = {"id": "W-Min", "display_name": "Minimal OpenAlex Title"} # ID without full URL
         parsed = _parse_openalex_work(item_json)
         self.assertIsNotNone(parsed)
@@ -159,11 +145,7 @@ class TestOpenAlexDataSource(unittest.TestCase):
 
     @patch('scimapper.scisourcer.openalex.openalex.config')
     def test_search_openalex_with_email(self, mock_oa_config):
-        """
-        Verify that providing a user email to `search_openalex_works` sets the email in the OpenAlex client configuration.
-        
-        This test mocks the OpenAlex API and configuration to ensure that the `user_email` parameter is correctly assigned to `openalex.config.email` during the search operation.
-        """
+        """Test that providing an email sets it in openalex.config."""
         # Store original email if any, to restore it. This is tricky with module-level config.
         # For a unit test, we assume we can set it and it's used.
         # The actual check of whether openalex lib *uses* it is harder to unit test.
@@ -183,6 +165,81 @@ class TestOpenAlexDataSource(unittest.TestCase):
             self.assertEqual(mock_oa_config.email, test_email)
             # Note: The finally block in search_openalex_works will try to restore it.
             # This test primarily verifies that the email IS SET.
+
+    def test_parse_openalex_work_with_cited_references(self):
+        """Test parsing of cited_references from an OpenAlex work record."""
+        item_json_with_refs = {
+            "id": "https://openalex.org/W_MAIN",
+            "display_name": "Paper with OpenAlex Refs",
+            "publication_year": 2023, # Added to make it a valid record
+            "referenced_works": [
+                "https://openalex.org/W123",
+                "https://openalex.org/W456",
+                "http://some.other.url/W789", # Invalid prefix
+                "https://openalex.org/W123",   # Duplicate
+                "https://openalex.org/WXYZ",   # Valid format
+                "https://openalex.org/",       # Invalid - no ID part
+                "https://openalex.org/w999",   # Lowercase w, should still work if ID format is W<digits>
+                None,                          # Invalid type
+                "not_a_url"                    # Invalid format
+            ]
+        }
+        parsed = _parse_openalex_work(item_json_with_refs)
+        self.assertIsNotNone(parsed, "Parsed object should not be None for valid input with refs")
+        self.assertIsNotNone(parsed.get("cited_references"), "cited_references should not be None when valid refs are present")
+        # The parser extracts the ID as is, so "w999" will be "w999". OpenAlex IDs are case-sensitive (W vs w).
+        # Current logic `split("/")[-1]` will get "w999".
+        # The check `and "openalex.org/W" in ref_url` means "w999" would be missed.
+        # Let's adjust expectation or the parser. Parser should be case-insensitive for "openalex.org/W" or flexible.
+        # For now, assuming the check is case-sensitive as written in current parser.
+        # With the updated parser (case-insensitive startswith and ID check "W" or "w"):
+        # "w999" should now be included.
+        self.assertListEqual(parsed["cited_references"], sorted(["W123", "W456", "WXYZ", "w999"]))
+
+
+        item_json_ref_lowercase_w_valid = {
+            "id": "https://openalex.org/W_MAIN_LW",
+            "display_name": "Paper with Lowercase w Ref",
+            "publication_year": 2023,
+            "referenced_works": [
+                "https://openalex.org/w777", # This should now be parsed
+                "https://openalex.org/work/w778" # Invalid path structure
+            ]
+        }
+        parsed_lw = _parse_openalex_work(item_json_ref_lowercase_w_valid)
+        self.assertIsNotNone(parsed_lw)
+        self.assertIsNotNone(parsed_lw.get("cited_references"), "Lowercase 'w' in URL should now be parsed")
+        self.assertListEqual(parsed_lw["cited_references"], ["w777"])
+
+
+        item_json_no_refs_field = {
+            "id": "https://openalex.org/W_NO_REFS_FIELD",
+            "display_name": "Paper without referenced_works field",
+            "publication_year": 2023
+        }
+        parsed_no_field = _parse_openalex_work(item_json_no_refs_field)
+        self.assertIsNotNone(parsed_no_field)
+        self.assertIsNone(parsed_no_field.get("cited_references"))
+
+        item_json_empty_refs_list = {
+            "id": "https://openalex.org/W_EMPTY_REFS",
+            "display_name": "Paper with empty referenced_works list",
+            "publication_year": 2023,
+            "referenced_works": []
+        }
+        parsed_empty_list = _parse_openalex_work(item_json_empty_refs_list)
+        self.assertIsNotNone(parsed_empty_list)
+        self.assertIsNone(parsed_empty_list.get("cited_references"))
+
+        item_json_all_invalid_refs = {
+            "id": "https://openalex.org/W_ALL_INVALID",
+            "display_name": "Paper with all invalid refs",
+            "publication_year": 2023,
+            "referenced_works": ["http://foo.bar/W1", None, "", "https://openalex.org/X123"] # X is not W
+        }
+        parsed_all_invalid = _parse_openalex_work(item_json_all_invalid_refs)
+        self.assertIsNotNone(parsed_all_invalid)
+        self.assertIsNone(parsed_all_invalid.get("cited_references"))
 
 if __name__ == '__main__':
     unittest.main()

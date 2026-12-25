@@ -13,16 +13,17 @@ def search_pubmed(
     email: Optional[str] = DEFAULT_TOOL_EMAIL,
 ) -> List[Dict[str, Any]]:
     """
-    Searches PubMed for articles matching a given query and returns them in a standardized internal format.
-    
-    Parameters:
-        query (str): The search query string.
-        max_results (int, optional): Maximum number of articles to retrieve. Defaults to 100.
-        tool (str, optional): Tool name for NCBI API identification. Defaults to "ScienceMappingLibrary".
-        email (Optional[str], optional): Email address for NCBI API compliance. Uses a default placeholder if not provided.
-    
+    Searches PubMed for articles matching the query.
+
+    Args:
+        query: The search query string (e.g., "cancer research").
+        max_results: The maximum number of articles to retrieve.
+        tool: The name of the tool making the request (as per NCBI guidelines).
+        email: The email address of the user/tool maintainer (as per NCBI guidelines).
+
     Returns:
-        List[Dict[str, Any]]: A list of dictionaries, each representing a parsed article with standardized metadata fields. Returns an empty list if an error occurs during the search or parsing.
+        A list of dictionaries, where each dictionary represents an article
+        and is parsed into a common internal format.
     """
     if not email:
         print("Warning: NCBI recommends providing an email for PubMed API access.")
@@ -51,12 +52,15 @@ def search_pubmed(
 
 def _parse_pubmed_article(article_data: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Convert a PubMed article dictionary from pymed into a standardized internal format.
-    
-    Extracts and normalizes key metadata fields including title, authors (formatted as "LastName FirstName"), journal, publication year, DOI, PubMed ID, abstract, keywords, funding information (parsed from grant strings), cited references (list of PMIDs), and the raw article data. Funding entries are structured when possible, with fallback to raw text if parsing fails. The result is suitable for downstream processing or analysis.
-    
+    Parses a single article dictionary from pymed's format to our common internal format.
+
+    Args:
+        article_data: A dictionary representing an article from pymed.
+
     Returns:
-        A dictionary containing the standardized article metadata.
+        A dictionary representing the article in the common internal format.
+        Keys include: 'title', 'authors', 'journal', 'year', 'doi', 'pubmed_id',
+                      'abstract', 'keywords', 'source_type'.
     """
     # Extracting authors: format as "LastName, FirstNameInitial"
     authors_list = []
@@ -79,10 +83,15 @@ def _parse_pubmed_article(article_data: Dict[str, Any]) -> Dict[str, Any]:
             year = int(year_str)
 
 
-    # Keywords - Pymed often provides a list of keywords
-    keywords = article_data.get("keywords", [])
-    if keywords is None: # Sometimes it can be None instead of an empty list
-        keywords = []
+    # Keywords - Pymed often provides a list of keywords. Apply normalization.
+    keywords_raw = article_data.get("keywords")
+    processed_keywords = []
+    if keywords_raw and isinstance(keywords_raw, list):
+        # Apply normalization: strip, lowercase, filter out empty strings after stripping
+        stripped_lowered_keywords = [str(kw).strip().lower() for kw in keywords_raw if kw and isinstance(kw, str) and str(kw).strip()]
+        # Get unique keywords and sort for consistency
+        if stripped_lowered_keywords:
+            processed_keywords = sorted(list(set(stripped_lowered_keywords)))
 
     # Funding Information from PubMed 'grants' (GR field in XML)
     # pymed puts this into article.grant_list, where each item is a string.
@@ -120,14 +129,15 @@ def _parse_pubmed_article(article_data: Dict[str, Any]) -> Dict[str, Any]:
                 if funder_name_str:
                      entry["funder_name"] = funder_name_str
 
+            # Only add the entry if we successfully parsed a funder name or grant ID.
+            # The raw_funding_text is already part of 'entry'.
             if entry.get("funder_name") or entry.get("grant_ids"):
                 funding_entries.append(entry)
-            else: # Only raw text, less structured but still capture
-                # This case might be redundant if grant_str is guaranteed to be non-empty here.
-                funding_entries.append({
-                    "raw_funding_text": grant_str,
-                    "source_of_info": "pubmed_GR_tag_unparsed"
-                })
+            # If neither funder_name nor grant_ids could be parsed from a non-empty grant_str,
+            # we might still want to log it or add it with just raw_funding_text.
+            # For now, if grant_str is present, parts[0] will be grant_ids, so this condition is met.
+            # The 'else' block that created a "pubmed_GR_tag_unparsed" entry is removed as likely redundant
+            # because if grant_str is non-empty, parts[0] will exist and be added to grant_ids.
 
     parsed_record = {
         "title": article_data.get("title"),
@@ -137,7 +147,7 @@ def _parse_pubmed_article(article_data: Dict[str, Any]) -> Dict[str, Any]:
         "doi": article_data.get("doi"),
         "pubmed_id": article_data.get("pubmed_id").split("\n")[0],
         "abstract": article_data.get("abstract"),
-        "keywords": keywords,
+        "keywords": processed_keywords,
         "funding_entries": funding_entries if funding_entries else None,
         "cited_references": None, # Initialize
         "source_type": "pubmed",

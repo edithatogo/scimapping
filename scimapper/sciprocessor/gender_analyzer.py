@@ -17,33 +17,39 @@ except ImportError:
     )
 
 class GenderAnalyzer:
-    def __init__(self, records: List[Dict[str, Any]], name_field: str = "authors"):
-        """
-        Initialize the GenderAnalyzer with a list of records and the field name containing author names.
-        
-        If the `gender-guesser` library is available, attempts to initialize its Detector for gender inference; otherwise, uses a placeholder heuristic.
-        """
+    def __init__(self,
+                 records: List[Dict[str, Any]],
+                 name_field: str = "authors",
+                 custom_gender_map: Optional[Dict[str, str]] = None
+                 ):
         self.records = records
-        self.name_field = name_field # Field containing author names
+        self.name_field = name_field
+        self.custom_gender_map = custom_gender_map if custom_gender_map else {}
+        # Normalize keys in custom_gender_map for easier lookup (e.g., lowercase)
+        # For now, assume keys are used as provided, but matching might need to be case-insensitive.
+        # Let's make the lookup case-insensitive for first names, and keep full names as is for now.
+        self.normalized_custom_gender_map_first_names: Dict[str, str] = {}
+        if self.custom_gender_map:
+            for name_key, gender_val in self.custom_gender_map.items():
+                # If key looks like a first name (single word), store its lowercase version
+                if ' ' not in name_key and ',' not in name_key:
+                    self.normalized_custom_gender_map_first_names[name_key.lower()] = gender_val.lower()
+                # Full names will be checked as is (case-sensitive for now, or could normalize them too)
+
+
         self.gender_detector = None
         if GENDER_GUESSER_AVAILABLE and gender_detector_module:
             try:
-                # Initialize with case_sensitive=False for broader matching
                 self.gender_detector = gender_detector_module.Detector(case_sensitive=False)
                 print("GenderAnalyzer: gender_guesser.Detector initialized.")
             except Exception as e:
                 warnings.warn(f"GenderAnalyzer: Failed to initialize gender_guesser.Detector - {e}. Will use placeholder.", RuntimeWarning)
-                self.gender_detector = None # Ensure it's None on failure
+                self.gender_detector = None
         else:
             print("GenderAnalyzer: gender_guesser not available. Using placeholder for gender inference.")
 
-
     def _get_first_name(self, full_name: str) -> Optional[str]:
-        """
-        Extracts the probable first name from a full name string.
-        
-        Handles names formatted as "Last, First M." or "First M. Last" by splitting on commas and spaces. Returns the first word of the relevant name part, or None if the input is invalid.
-        """
+        """Extracts a potential first name from a full name string."""
         if not full_name or not isinstance(full_name, str):
             return None
 
@@ -61,12 +67,10 @@ class GenderAnalyzer:
 
     def infer_author_genders(self) -> List[Dict[str, Any]]:
         """
-        Infers the gender of each unique author in the records using either the `gender-guesser` library or a placeholder heuristic.
-        
-        For each unique author name, extracts the first name and attempts to determine gender. If `gender-guesser` is available, uses its detector; otherwise, applies a simple heuristic based on the first letter and length of the first name. Returns a list of dictionaries containing the original author name, the first name used for inference, and the inferred gender.
-        
-        Returns:
-            List[Dict[str, Any]]: A list of dictionaries, each with keys `"name"`, `"first_name_used_for_guess"`, and `"inferred_gender"`.
+        Adds inferred gender to author records. This is a placeholder.
+        A real implementation would use a library like gender-guesser.
+        This method MODIFIES the records in-place or returns new ones.
+        For now, let's return a new list of authors with gender.
         """
         authors_with_gender: List[Dict[str, Any]] = []
         processed_authors = set() # To avoid re-processing same author name
@@ -81,45 +85,57 @@ class GenderAnalyzer:
                     continue
 
                 first_name = self._get_first_name(author_name_full)
-                inferred_gender = "unknown" # Default
+                inferred_gender = "unknown"
+                gender_source = "unknown"
 
-                if first_name and self.gender_detector: # Use gender_guesser if available
+                # 1. Check custom map using full name first (case-sensitive for full names for now)
+                if author_name_full in self.custom_gender_map:
+                    inferred_gender = self.custom_gender_map[author_name_full]
+                    gender_source = "custom_map_full_name"
+
+                # 2. If not found by full name, check custom map using extracted first name (case-insensitive)
+                elif first_name and first_name.lower() in self.normalized_custom_gender_map_first_names:
+                    inferred_gender = self.normalized_custom_gender_map_first_names[first_name.lower()]
+                    gender_source = "custom_map_first_name"
+
+                # 3. If not in custom map, use gender_guesser if available
+                elif first_name and self.gender_detector:
                     try:
-                        # gender-guesser returns: female, mostly_female, male, mostly_male, andy, unknown
                         raw_gender = self.gender_detector.get_gender(first_name)
                         inferred_gender = raw_gender
-                        # Optional: map to simpler categories if desired
-                        # if raw_gender in ['female', 'mostly_female']: inferred_gender = 'female'
-                        # elif raw_gender in ['male', 'mostly_male']: inferred_gender = 'male'
-                        # elif raw_gender == 'andy': inferred_gender = 'androgynous'
-                        # else: inferred_gender = 'unknown' # Covers 'unknown', 'name_not_found'
+                        gender_source = "gender_guesser"
                     except Exception as e:
                         warnings.warn(f"GenderAnalyzer: Error calling gender_guesser for name '{first_name}': {e}", RuntimeWarning)
                         inferred_gender = 'error_in_guessing'
-                elif first_name: # Fallback to placeholder if gender_detector is not available
+                        gender_source = "gender_guesser_error"
+
+                # 4. Fallback to placeholder if still unknown and first_name exists
+                elif first_name:
                     if first_name.lower().startswith(('a','i','e','u')) and len(first_name) > 3 :
                          inferred_gender = 'female (placeholder)'
-                    elif len(first_name) > 0 : # Ensure first_name is not empty
+                    elif len(first_name) > 0 :
                          inferred_gender = 'male (placeholder)'
+                    gender_source = "placeholder"
 
                 authors_with_gender.append({
                     "name": author_name_full,
                     "first_name_used_for_guess": first_name,
-                    "inferred_gender": inferred_gender
+                    "inferred_gender": inferred_gender,
+                    "gender_source": gender_source
                 })
                 processed_authors.add(author_name_full)
 
-        log_message = "GenderAnalyzer: Processed {num_authors} unique author names for gender inference ({method} logic)."
-        method_used = "gender_guesser" if self.gender_detector else "placeholder"
-        print(log_message.format(num_authors=len(processed_authors), method=method_used))
+        # Adjust log message slightly if needed, or keep as is.
+        # The method_used can now be more complex (custom, gender_guesser, placeholder)
+        # For simplicity, the existing log is okay, or could be removed if too noisy.
+        # print(f"GenderAnalyzer: Processed {len(processed_authors)} unique author names for gender inference.")
         return authors_with_gender
 
     def get_gender_distribution_stats(self) -> Dict[str, Any]:
         """
-        Compute and return statistics on the inferred gender distribution among authors.
-        
-        Returns:
-            stats (Dict[str, Any]): A dictionary containing the total number of authors processed and the count of each inferred gender category.
+        Calculates statistics on gender distribution. Placeholder.
+        This would typically run *after* infer_author_genders has augmented data
+        or by calling it internally.
         """
         # For this example, let's assume infer_author_genders is called implicitly
         # or the records passed to __init__ are already augmented.

@@ -4,14 +4,16 @@ import re # Moved import re to the top
 
 def parse_wos_file(file_path: str, encoding: str = 'utf-8') -> List[Dict[str, Any]]:
     """
-    Parse a Web of Science export file into a list of standardized record dictionaries.
-    
-    Parameters:
-        file_path (str): Path to the Web of Science export file.
-        encoding (str): File encoding to use. Defaults to 'utf-8'.
-    
+    Parses a Web of Science export file (e.g., plain text, BibTeX) using metaknowledge.
+    WoS plain text files usually contain field tags like TI, AU, SO, PY, AB, DE, CR etc.
+
+    Args:
+        file_path: The path to the Web of Science export file.
+        encoding: The encoding of the file. Defaults to 'utf-8'.
+
     Returns:
-        List[Dict[str, Any]]: List of parsed records, each as a dictionary in a common internal format. Returns an empty list if the file cannot be read or contains no valid records.
+        A list of dictionaries, where each dictionary represents a record
+        parsed into a common internal format.
     """
     records_data: List[Dict[str, Any]] = []
     try:
@@ -40,12 +42,14 @@ def parse_wos_file(file_path: str, encoding: str = 'utf-8') -> List[Dict[str, An
 
 def _parse_wos_record(record: metaknowledge.Record) -> Optional[Dict[str, Any]]:
     """
-    Convert a single Web of Science (WoS) record from `metaknowledge.Record` into a standardized dictionary format.
-    
+    Parses a single metaknowledge.Record object into our common internal format.
+
+    Args:
+        record: A metaknowledge.Record object.
+
     Returns:
-        A dictionary containing parsed bibliographic, funding, and citation information, or `None` if the record is empty or lacks a title.
-    
-    The output includes normalized fields for title, authors, journal, year, DOI, WoS ID, abstract, keywords (from both author keywords and Keywords Plus), document type, times cited, raw record data, structured funding entries (from FU and FX fields), and a list of cited reference DOIs if available.
+        A dictionary representing the record in the common internal format,
+        or None if the record is minimal or cannot be parsed.
     """
     if not record:
         return None
@@ -104,13 +108,14 @@ def _parse_wos_record(record: metaknowledge.Record) -> Optional[Dict[str, Any]]:
     elif isinstance(keywords_id, list):
         all_keywords.extend([str(k).strip() for k in keywords_id if str(k).strip()])
 
-    # Remove duplicates while preserving order (if important, otherwise set is fine)
-    seen_keywords = set()
-    unique_keywords = []
-    for kw in all_keywords:
-        if kw.lower() not in seen_keywords: # Case-insensitive check for uniqueness
-            seen_keywords.add(kw.lower())
-            unique_keywords.append(kw)
+    # Normalize keywords: lowercase, strip, get unique, then sort.
+    processed_keywords = []
+    if all_keywords:
+        normalized_keywords = [kw.lower().strip() for kw in all_keywords]
+        # Filter out any potential empty strings that might result from splitting, etc.
+        processed_keywords = sorted(list(set(
+            kw for kw in normalized_keywords if kw
+        )))
 
     # Document type: PT (Publication Type) is often just 'J' or 'C'. DT (Document Type) is more descriptive.
     doc_type = record.get('DT', None)
@@ -130,7 +135,7 @@ def _parse_wos_record(record: metaknowledge.Record) -> Optional[Dict[str, Any]]:
         "doi": record.get('DI', None),
         "wos_id": wos_id,
         "abstract": record.get('AB', None),
-        "keywords": unique_keywords,
+        "keywords": processed_keywords,
         "document_type": doc_type,
         "source_type": "wos",
         "times_cited_wos": record.get('TC', None), # WoS specific citation count
@@ -177,19 +182,21 @@ def _parse_wos_record(record: metaknowledge.Record) -> Optional[Dict[str, Any]]:
                 # (already set by funder_name_str = fu_item_str)
                 pass # funder_name_str is already fu_item_str
 
-            if funder_name_str: # Ensure funder_name_str is not empty
-                entry["funder_name"] = funder_name_str.strip() # Ensure stripped
+            # Always set funder_name based on funder_name_str, even if it's an empty string.
+            entry["funder_name"] = funder_name_str.strip()
+
             if grant_ids_for_entry:
                 entry["grant_ids"] = grant_ids_for_entry
 
             # Only add entry if we have a funder name or grant IDs
-            if entry.get("funder_name") or entry.get("grant_ids"):
+            # If funder_name_str (which defaults to fu_item_str) or grant_ids were populated, add the entry.
+            # Since fu_item_str is guaranteed non-empty here, funder_name_str will be non-empty.
+            # So, entry["funder_name"] will always be set.
+            if entry.get("funder_name") or entry.get("grant_ids"): # This condition will likely always be true if fu_item_str is not empty
                  funding_entries.append(entry)
-            elif fu_item_str: # If nothing specific parsed but original FU string exists
-                # This case should ideally be covered by funder_name_str being set to fu_item_str
-                # but as a fallback for unparsed non-empty strings:
-                if "funder_name" not in entry and "grant_ids" not in entry: # Re-check if it's truly unparsed
-                    funding_entries.append({"raw_funding_text": fu_item_str, "funder_name":fu_item_str, "source_of_info": "wos_FU_field_as_funder_name"})
+            # The elif block that created "wos_FU_field_as_funder_name" is removed.
+            # If fu_item_str is non-empty, entry["funder_name"] will be set to it by default,
+            # and the above if condition will pass.
 
 
     # Store FX (Funding Text) if available. This is typically free text acknowledgements.
@@ -213,30 +220,38 @@ def _parse_wos_record(record: metaknowledge.Record) -> Optional[Dict[str, Any]]:
 
     # Cited References (CR tag from WoS)
     # Each item in record.get('CR', []) is a string like "Author, Year, Journal, V, P, DOI"
-    # We want to extract DOIs if possible.
+    # We want to extract DOIs if possible, then WoS IDs as fallback.
     cited_references_list: List[str] = []
     raw_cited_refs = record.get('CR', [])
     if isinstance(raw_cited_refs, list):
         for ref_str_raw in raw_cited_refs:
-            ref_str = str(ref_str_raw) # Ensure it's a string
+            ref_str = str(ref_str_raw).strip()
+            if not ref_str: continue
+
+            identifier_found_for_this_ref = False
+
+            # 1. Prioritize DOI
             # Regex to find DOIs: matches "10." followed by numbers/letters/.-_();:/
-            # This is a common pattern for DOIs.
             doi_match = re.search(r'\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b', ref_str, re.IGNORECASE)
             if doi_match:
-                doi = doi_match.group(1).strip()
-                # Further clean DOI: remove trailing dots sometimes found in WoS CR tags
-                if doi.endswith('.'):
-                    doi = doi[:-1]
-                cited_references_list.append(doi)
-            # else:
-                # If no DOI, could try to parse WoS ID or store raw string, but focusing on DOIs for now.
-                # For example, if WoS ID like "WOS:000..." is present and extractable.
-                # wos_id_match = re.search(r'\b(WOS:[0-9A-Z]+)\b', ref_str, re.IGNORECASE)
-                # if wos_id_match:
-                #    cited_references_list.append(wos_id_match.group(1))
+                doi = doi_match.group(1).strip().rstrip('.') # Cleaned DOI
+                if doi: # Ensure not empty after stripping
+                    cited_references_list.append(doi)
+                    identifier_found_for_this_ref = True
+
+            # 2. If no DOI, try to find WoS Accession Number (UT)
+            if not identifier_found_for_this_ref:
+                # Pattern for WoS ID like WOS:000293277400008 or WOS:A1993LA09000001
+                # Making it slightly more general for the alphanumeric part's length.
+                wos_id_match = re.search(r'\b(WOS:[0-9A-Za-z]{10,25})\b', ref_str)
+                if wos_id_match:
+                    cited_references_list.append(wos_id_match.group(1).strip())
+                    identifier_found_for_this_ref = True
+
+            # Not storing raw reference string if no ID found, to keep the list clean with identifiers.
 
     if cited_references_list:
-        parsed["cited_references"] = sorted(list(set(cited_references_list))) # Store unique sorted DOIs
+        parsed["cited_references"] = sorted(list(set(cited_references_list)))
     else:
         parsed["cited_references"] = None
 

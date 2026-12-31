@@ -1,3 +1,10 @@
+> [!WARNING]
+> **ARCHIVED & CONSOLIDATED (2026-12-31):** This repository (including its `scisourcer`, `sciwrangler`, and `sciprocessor` sub-packages) is superseded and archived. All implemented and planned capabilities have been consolidated into the canonical ecosystem:
+> - **[`edithatogo/CiteLattice`](https://github.com/edithatogo/CiteLattice)** — canonical Rust-native bibliometrics & scientometrics engine (absorbs `sciprocessor` & analytical/network/visualization `pybibx` workflows; see [consolidation crosswalk](https://github.com/edithatogo/CiteLattice/pull/54)).
+> - **[`edithatogo/searchright`](https://github.com/edithatogo/searchright)** — acquisition, filtering, deduplication & CSL-JSON wrangling (absorbs `scisourcer` & `sciwrangler`; see [portfolio reuse](https://github.com/edithatogo/searchright/pull/944)).
+> - **[`edithatogo/sourceright`](https://github.com/edithatogo/sourceright)** — citation-string parsing & reference integrity verification.
+> - **[`edithatogo/citeweft`](https://github.com/edithatogo/citeweft)** — abstract & full-text document extraction.
+
 # scimapper
 
 `scimapper` is a Python library for modular bibliometric analysis. It is designed to be extensible and easy to use, and it is composed of three distinct sub-packages: `scisourcer`, for sourcing data; `sciwrangler`, for pre-processing data; and `sciprocessor`, for analyzing data. This modular design allows researchers to use the entire `scimapper` library for end-to-end workflows or to incorporate individual components into other projects.
